@@ -8,18 +8,15 @@ import websockets
 ROOMS = {}
 MAX_PLAYERS = 4
 
-
 def make_code():
   while True:
     code = "".join(random.choices("ABCDEFGHJKLMNPQRSTUVWXYZ23456789", k=5))
     if code not in ROOMS:
       return code
 
-
 def health_check(connection, request):
   if request.headers.get("Upgrade", "").lower() != "websocket":
     return connection.respond(HTTPStatus.OK, "Relay OK\n")
-
 
 async def handler(ws):
   room_code = None
@@ -67,7 +64,7 @@ async def handler(ws):
       elif room_code and room_code in ROOMS and slot is not None:
         room = ROOMS[room_code]
         if slot == 0:
-          # Host broadcasts snapshots/lobby updates to all connected guests
+          # Host broadcasts snapshots and lobby updates to all connected guests
           for i in range(1, MAX_PLAYERS):
             if room[i] is not None:
               try:
@@ -110,14 +107,12 @@ async def handler(ws):
           except Exception:
             pass
 
-
 async def main():
   port = int(os.environ.get("PORT", 8765))
   async with websockets.serve(
       handler, "0.0.0.0", port, process_request=health_check
   ):
     await asyncio.Future()
-
 
 if __name__ == "__main__":
   asyncio.run(main())
