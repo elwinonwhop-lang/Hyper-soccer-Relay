@@ -6,113 +6,144 @@ import random
 import websockets
 
 ROOMS = {}
-MAX_PLAYERS = 4
+MAX_ROOM_PLAYERS = 4
+CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
-def make_code():
-  while True:
-    code = "".join(random.choices("ABCDEFGHJKLMNPQRSTUVWXYZ23456789", k=5))
-    if code not in ROOMS:
-      return code
+
+def new_code():
+    while True:
+        code = "".join(random.choices(CODE_CHARS, k=5))
+        if code not in ROOMS:
+            return code
+
 
 def health_check(connection, request):
-  if request.headers.get("Upgrade", "").lower() != "websocket":
-    return connection.respond(HTTPStatus.OK, "Relay OK\n")
+    if request.headers.get("Upgrade", "").lower() != "websocket":
+        body = json.dumps({
+            "service": "Hyper Soccer relay",
+            "status": "online",
+            "maxPlayersPerRoom": MAX_ROOM_PLAYERS,
+            "rooms": len(ROOMS),
+        })
+        return connection.respond(HTTPStatus.OK, body + "\n")
+
+
+async def send_json(ws, payload):
+    try:
+        await ws.send(json.dumps(payload, separators=(",", ":")))
+    except Exception:
+        pass
+
+
+async def relay_to_host(room, payload):
+    if room and room.get("host"):
+        await send_json(room["host"], payload)
+
+
+async def relay_to_guests(room, payload, target_cid=None):
+    if not room:
+        return
+    for member, info in list(room["members"].items()):
+        if member == room["host"]:
+            continue
+        if target_cid and info.get("cid") != target_cid:
+            continue
+        await send_json(member, payload)
+
+
+async def detach(ws, state, notify=True):
+    room = state.get("room")
+    if not room:
+        return
+    state["room"] = None
+
+    if ws == room.get("host"):
+        if notify:
+            await relay_to_guests(room, {"g": "HSOC", "v": 6, "t": "closed", "host": 1})
+        ROOMS.pop(room["code"], None)
+        room["members"].clear()
+        return
+
+    info = room["members"].pop(ws, None)
+    cid = (info or {}).get("cid") or state.get("cid")
+    if notify and cid:
+        await relay_to_host(room, {"g": "HSOC", "v": 6, "t": "leave", "cid": cid})
+
 
 async def handler(ws):
-  room_code = None
-  slot = None
-  try:
-    async for raw in ws:
-      msg = json.loads(raw)
-      action = msg.get("relay")
-
-      if action == "create":
-        room_code = make_code()
-        ROOMS[room_code] = [ws, None, None, None]
-        slot = 0
-        await ws.send(
-            json.dumps({"relay": "created", "code": room_code, "slot": 0})
-        )
-
-      elif action == "join":
-        code = str(msg.get("code", "")).upper().strip()
-        room = ROOMS.get(code)
-        if not room:
-          await ws.send(json.dumps({"relay": "error", "msg": "Room not found"}))
-        elif ws in room:
-          room_code = code
-          slot = room.index(ws)
-          await ws.send(
-              json.dumps({"relay": "joined", "code": code, "slot": slot})
-          )
-        else:
-          open_slot = next(
-              (i for i in range(1, MAX_PLAYERS) if room[i] is None), None
-          )
-          if open_slot is None:
-            await ws.send(
-                json.dumps({"relay": "error", "msg": "Room is full (4/4)"})
-            )
-          else:
-            room_code = code
-            room[open_slot] = ws
-            slot = open_slot
-            await ws.send(
-                json.dumps({"relay": "joined", "code": code, "slot": slot})
-            )
-
-      elif room_code and room_code in ROOMS and slot is not None:
-        room = ROOMS[room_code]
-        if slot == 0:
-          # Host broadcasts snapshots and lobby updates to all connected guests
-          for i in range(1, MAX_PLAYERS):
-            if room[i] is not None:
-              try:
-                await room[i].send(raw)
-              except Exception:
-                pass
-        else:
-          # Guests forward their inputs to the Host, tagged with their slot ID (1, 2, or 3)
-          msg["slot"] = slot
-          tagged = json.dumps(msg, separators=(",", ":"))
-          if room[0] is not None:
+    state = {"room": None, "cid": None}
+    try:
+        async for raw in ws:
             try:
-              await room[0].send(tagged)
+                message = json.loads(raw)
             except Exception:
-              pass
+                continue
+            if not isinstance(message, dict):
+                continue
 
-  except websockets.ConnectionClosed:
-    pass
-  finally:
-    if room_code and room_code in ROOMS and slot is not None:
-      room = ROOMS[room_code]
-      if slot == 0:
-        # Host disconnected: notify all guests and close the room
-        for i in range(1, MAX_PLAYERS):
-          if room[i] is not None:
-            try:
-              await room[i].send(json.dumps({"g": "HSOC", "t": "closed"}))
-            except Exception:
-              pass
-        del ROOMS[room_code]
-      else:
-        # A guest disconnected: free their slot and tell the Host which slot left
-        if room[slot] == ws:
-          room[slot] = None
-        if room[0] is not None:
-          try:
-            await room[0].send(
-                json.dumps({"g": "HSOC", "t": "leave", "slot": slot})
-            )
-          except Exception:
-            pass
+            if message.get("relay") == "create":
+                if state["room"]:
+                    await detach(ws, state, notify=False)
+                code = new_code()
+                room = {"code": code, "host": ws, "members": {ws: {"cid": None}}}
+                ROOMS[code] = room
+                state["room"] = room
+                await send_json(ws, {"relay": "created", "code": code})
+                continue
+
+            if message.get("relay") == "join":
+                raw_code = str(message.get("code", "")).upper()
+                code = "".join(c for c in raw_code if c in CODE_CHARS)
+                room = ROOMS.get(code)
+                if not room:
+                    await send_json(ws, {"relay": "error", "msg": "Room not found. Check the party code."})
+                    continue
+                if state["room"] == room:
+                    await send_json(ws, {"relay": "joined", "code": code})
+                    continue
+                if len(room["members"]) >= MAX_ROOM_PLAYERS:
+                    await send_json(ws, {"relay": "error", "msg": "Room is full. A party can have up to 4 players."})
+                    continue
+                if state["room"]:
+                    await detach(ws, state, notify=False)
+                state["room"] = room
+                room["members"][ws] = {"cid": state["cid"]}
+                await send_json(ws, {"relay": "joined", "code": code})
+                continue
+
+            room = state.get("room")
+            if not room or ws not in room["members"] or message.get("g") != "HSOC":
+                continue
+
+            if ws == room["host"]:
+                target = str(message["to"]) if message.get("to") else None
+                await relay_to_guests(room, message, target_cid=target)
+            else:
+                if message.get("cid"):
+                    cid = str(message["cid"])[:64]
+                    state["cid"] = cid
+                    room["members"][ws]["cid"] = cid
+                await relay_to_host(room, message)
+
+    except websockets.ConnectionClosed:
+        pass
+    finally:
+        await detach(ws, state, notify=True)
+
 
 async def main():
-  port = int(os.environ.get("PORT", 8765))
-  async with websockets.serve(
-      handler, "0.0.0.0", port, process_request=health_check
-  ):
-    await asyncio.Future()
+    port = int(os.environ.get("PORT", 8765))
+    async with websockets.serve(
+        handler,
+        "0.0.0.0",
+        port,
+        process_request=health_check,
+        ping_interval=25,
+        ping_timeout=20,
+        max_size=64 * 1024,
+    ):
+        await asyncio.Future()
+
 
 if __name__ == "__main__":
-  asyncio.run(main())
+    asyncio.run(main())
